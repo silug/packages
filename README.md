@@ -9,7 +9,31 @@ dnf straight at those release downloads. All packages and `repomd.xml` are
 signed with the SIMP 7 release key, `RPM-GPG-KEY-SIMP-7`.
 
 The site is deployed by the `Deploy GitHub Pages` workflow
-(`.github/workflows/pages.yml`) from the contents of `site/`.
+(`.github/workflows/pages.yml`) from the contents of `site/` plus the
+`repodata` branch.
+
+## Repository metadata
+
+The `RELENG: Publish yum repository metadata` workflow
+(`.github/workflows/repodata.yml`) builds a channel (currently `unstable`)
+from the components pinned in simp-core's `Puppetfile.pinned`. For el8, el9
+and el10 it checks that every RPM is signed with `RPM-GPG-KEY-SIMP-7`,
+generates the metadata with each package pointing at its GitHub Release
+download, checks with `dnf repoclosure` that everything can be installed from
+the channel, the OS, EPEL and OpenVox 9, and signs `repomd.xml`. Publishing
+commits `<channel>/<dist>/repodata/` to the `repodata` branch and redeploys
+the site. Each `<channel>/<dist>/manifest.txt` records the simp-core commit
+and the package URLs.
+
+To use a channel:
+
+```sh
+curl -o /etc/yum.repos.d/simp-unstable.repo https://packages.simp-project.com/unstable/simp.repo
+```
+
+The repo file enables `gpgcheck` and `repo_gpgcheck` with the key at
+https://packages.simp-project.com/RPM-GPG-KEY-SIMP-7. SIMP also needs the
+OpenVox 9 and EPEL repositories.
 
 ## Third-party module RPMs
 

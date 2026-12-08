@@ -18,37 +18,15 @@
 # third-party module.
 
 require 'json'
-
-# Evaluates a Puppetfile, recording each `mod` and the `moduledir` it's under.
-class PinnedPuppetfile
-  attr_reader :modules
-
-  def initialize(path)
-    @modules = []
-    @moduledir = nil
-    instance_eval(File.read(path), path)
-  end
-
-  def forge(*); end
-
-  def moduledir(dir)
-    @moduledir = dir
-  end
-
-  def mod(name, opts = {})
-    @modules << opts.merge(name: name, moduledir: @moduledir)
-  end
-end
+require_relative 'pinned_puppetfile'
 
 puppetfile = ARGV.shift || 'Puppetfile.pinned'
 wanted = ARGV.flat_map { |arg| arg.split(%r{[\s,]+}) }.reject(&:empty?)
 
 third_party = PinnedPuppetfile.new(puppetfile).modules.filter_map do |m|
-  next unless m[:moduledir] == 'src/puppet/modules'
-  next if m[:name].split('-', 2).first == 'simp'
+  next unless PinnedPuppetfile.third_party?(m)
 
-  repo = m[:git].to_s[%r{\Ahttps://github\.com/simp/([^/]+?)(?:\.git)?/?\z}, 1]
-  raise "#{m[:name]}: :git isn't a github.com/simp repository: #{m[:git].inspect}" unless repo
+  repo = PinnedPuppetfile.repo(m)
   raise "#{m[:name]}: pinned without :tag or :ref" unless m[:tag] || m[:ref]
 
   if m[:tag]

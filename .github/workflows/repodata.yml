@@ -1,0 +1,253 @@
+# Build, sign and publish the yum repository metadata for a SIMP channel.
+#
+# ------------------------------------------------------------------------------
+#
+# The packages are the RPMs of every component pinned in simp-core's
+# Puppetfile.pinned, at a chosen simp-core ref: SIMP components from their
+# own GitHub Releases, third-party modules from this repository's releases
+# (see release_third_party_rpms.yml). .github/scripts/repodata_rpms.rb picks
+# them.
+#
+# For each dist (el8, el9, el10), in an AlmaLinux container of that release:
+#
+# 1. Download every RPM and check it is signed with RPM-GPG-KEY-SIMP-7
+#    (site/RPM-GPG-KEY-SIMP-7).
+# 2. Run createrepo_c with `--baseurl https://github.com/`, so each package's
+#    location is its GitHub Release download URL, and keep only repodata/.
+#    The RPMs themselves are never copied.
+# 3. Check with `dnf repoclosure` that every dependency is met by the channel,
+#    the OS, EPEL or OpenVox 9.
+# 4. Sign repodata/repomd.xml with the SIMP 7 key (repomd.xml.asc), so
+#    clients can use repo_gpgcheck.
+#
+# Publishing commits <channel>/<dist>/ (repodata/ and a manifest.txt of the
+# package URLs) and <channel>/simp.repo to the `repodata` branch, then
+# deploys the site (pages.yml), which serves site/ plus that branch.
+#
+# `dry_run` (the default) does steps 1-4 and keeps the metadata as workflow
+# artifacts without publishing. Pull requests that change this workflow or
+# its scripts do steps 1-3.
+#
+# Secrets:
+#
+#   SIMP_RELEASE_GPG_SIGNING_KEY             GPG signing key's secret key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_ID          Fingerprint of signing key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_PASSPHRASE  Passphrase to use GPG signing key
+#
+# ------------------------------------------------------------------------------
+---
+name: 'RELENG: Publish yum repository metadata'
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Channel to publish'
+        type: choice
+        options:
+          - unstable
+        default: unstable
+      simp_core_ref:
+        description: 'simp/simp-core branch, tag or commit to take the pins from'
+        required: false
+        default: 'master'
+      dry_run:
+        description: 'Dry run: build and sign the metadata, keep it as workflow artifacts, publish nothing'
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - '.github/workflows/repodata.yml'
+      - '.github/workflows/pages.yml'
+      - '.github/scripts/**'
+
+permissions:
+  contents: read
+
+# Publishing runs must not overlap.
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' && !inputs.dry_run) && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CHANNEL: ${{ inputs.channel || 'unstable' }}
+  SIMP_CORE_REF: ${{ inputs.simp_core_ref || 'master' }}
+  SIGN: ${{ github.event_name == 'workflow_dispatch' }}
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+
+jobs:
+  plan:
+    name: 'List the packages'
+    runs-on: ubuntu-latest
+    outputs:
+      simp_core_sha: ${{ steps.plan.outputs.simp_core_sha }}
+      dists: ${{ steps.plan.outputs.dists }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 'Check out simp/simp-core at ${{ env.SIMP_CORE_REF }}'
+        uses: actions/checkout@v7
+        with:
+          repository: simp/simp-core
+          ref: ${{ env.SIMP_CORE_REF }}
+          path: simp-core
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+
+      - name: 'List the RPMs'
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          simp_core_sha="$(git -C simp-core rev-parse HEAD)"
+          echo "simp_core_sha=${simp_core_sha}" >> "$GITHUB_OUTPUT"
+          echo "dists=$(jq -nc '[8, 9, 10] | map({dist: "el\(.)", major: "\(.)"})')" >> "$GITHUB_OUTPUT"
+
+          ruby .github/scripts/repodata_rpms.rb simp-core/Puppetfile.pinned el8 el9 el10 > rpms.tsv
+
+          {
+            echo "simp/simp-core ${simp_core_sha}"
+            echo
+            cut -f1 rpms.tsv | sort | uniq -c | awk '{ print "- " $2 ": " $1 " RPMs" }'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpm-list
+          path: rpms.tsv
+          if-no-files-found: error
+
+  metadata:
+    name: 'Build the ${{ matrix.dist }} metadata'
+    needs: plan
+    runs-on: ubuntu-latest
+    container: docker.io/library/almalinux:${{ matrix.major }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.dists) }}
+    steps:
+      - name: 'Install tools'
+        run: dnf -y install createrepo_c gnupg2
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpm-list
+
+      - name: 'Build the metadata'
+        run: .github/scripts/build_repodata.sh rpms.tsv "${{ matrix.dist }}" site/RPM-GPG-KEY-SIMP-7 "out/${{ matrix.dist }}"
+
+      - name: 'Check that every package can be installed'
+        run: .github/scripts/repoclosure.sh "out/${{ matrix.dist }}"
+
+      - name: 'Record what the metadata was built from'
+        env:
+          SIMP_CORE_SHA: ${{ needs.plan.outputs.simp_core_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          manifest="out/${{ matrix.dist }}/manifest.txt"
+          {
+            echo "# SIMP ${CHANNEL} ${{ matrix.dist }}"
+            echo "# Pins: simp/simp-core ${SIMP_CORE_SHA}"
+            echo "# Built by ${RUN_URL}"
+            cat "$manifest"
+          } > "${manifest}.new"
+          mv "${manifest}.new" "$manifest"
+
+      - name: 'Sign repomd.xml'
+        if: ${{ env.SIGN == 'true' }}
+        env:
+          KEY: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY }}
+          KEY_ID: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY_ID }}
+          PASSPHRASE: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY_PASSPHRASE }}
+        run: |
+          repomd="out/${{ matrix.dist }}/repodata/repomd.xml"
+
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          gpg --batch --import <<< "$KEY"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --local-user "$KEY_ID" --armor --detach-sign "$repomd" <<< "$PASSPHRASE"
+          rm -rf -- "$GNUPGHOME"
+
+          # The signature must verify against the published public key alone.
+          GNUPGHOME="$(mktemp -d)"
+          gpg --batch --import site/RPM-GPG-KEY-SIMP-7
+          gpg --batch --verify "${repomd}.asc" "$repomd"
+          rm -rf -- "$GNUPGHOME"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: repodata-${{ matrix.dist }}
+          path: out/${{ matrix.dist }}/
+          if-no-files-found: error
+
+  publish:
+    name: "Publish the ${{ inputs.channel || 'unstable' }} channel"
+    needs: [plan, metadata]
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 'Switch to the repodata branch'
+        run: |
+          if git ls-remote --exit-code --heads origin repodata > /dev/null; then
+            git fetch --depth 1 origin repodata
+            git switch -c repodata FETCH_HEAD
+          else
+            git switch --orphan repodata
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: repodata-*
+          path: _repodata
+
+      - name: 'Replace the channel and commit'
+        env:
+          SIMP_CORE_SHA: ${{ needs.plan.outputs.simp_core_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          rm -rf -- "${CHANNEL:?}"
+          mkdir "$CHANNEL"
+          for d in _repodata/repodata-*; do
+            mv "$d" "${CHANNEL}/${d#_repodata/repodata-}"
+          done
+          rmdir _repodata
+
+          cat > "${CHANNEL}/simp.repo" <<EOF
+          [simp-${CHANNEL}]
+          name=SIMP ${CHANNEL} (EL \$releasever)
+          baseurl=https://packages.simp-project.com/${CHANNEL}/el\$releasever/
+          enabled=1
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=https://packages.simp-project.com/RPM-GPG-KEY-SIMP-7
+          EOF
+          sed -i 's/^ *//' "${CHANNEL}/simp.repo"
+
+          git add -A -- "$CHANNEL"
+          if git diff --cached --quiet; then
+            echo "The ${CHANNEL} metadata is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "Publish ${CHANNEL} from simp/simp-core ${SIMP_CORE_SHA}" -m "Built by ${RUN_URL}"
+          git push origin HEAD:refs/heads/repodata
+
+  deploy:
+    name: 'Deploy the site'
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

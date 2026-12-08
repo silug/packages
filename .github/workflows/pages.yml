@@ -1,5 +1,11 @@
-# Deploy the contents of site/ to GitHub Pages
-# (https://packages.simp-project.com).
+# Deploy https://packages.simp-project.com to GitHub Pages.
+#
+# The site is site/ from this commit plus the whole `repodata` branch (the
+# channels' yum metadata, written by repodata.yml), which may not exist yet.
+# Every deployment replaces the whole site, so it always includes both.
+#
+# repodata.yml calls this after publishing, because its push to `repodata`
+# can't trigger workflows itself.
 ---
 name: Deploy GitHub Pages
 
@@ -8,14 +14,10 @@ on:
     branches:
       - main
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-# Let one deployment finish rather than cancelling it part-way through
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -23,10 +25,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: 'Add the repodata branch to site/'
+        run: |
+          mkdir _site
+          cp -a site/. _site/
+          if git ls-remote --exit-code --heads origin repodata > /dev/null; then
+            git fetch --depth 1 origin repodata
+            git archive FETCH_HEAD | tar -x -C _site
+          fi
+          find _site -type f | sort
+
       - uses: actions/configure-pages@v6
+
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: site
+          path: _site
 
   deploy:
     name: Deploy site
@@ -35,6 +49,10 @@ jobs:
     permissions:
       pages: write
       id-token: write
+    # Let one deployment finish rather than cancelling it part-way through
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
