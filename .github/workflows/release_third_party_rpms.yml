@@ -117,8 +117,6 @@ jobs:
     name: 'Build ${{ matrix.module.name }} (${{ matrix.os }})'
     needs: plan
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -151,6 +149,13 @@ jobs:
         env:
           rpm_file_paths: ${{ steps.build-and-sign-rpm.outputs.rpm_file_paths }}
           rpm_gpg_file: ${{ steps.build-and-sign-rpm.outputs.rpm_gpg_file }}
+          NOTES: >-
+            RPMs of ${{ matrix.module.name }} from
+            https://github.com/simp/${{ matrix.module.repo }} at
+            ${{ matrix.module.pin }} (commit ${{ matrix.module.sha }}),
+            built against simp/simp-core ${{ needs.plan.outputs.simp_core_sha }}
+            by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            and signed with RPM-GPG-KEY-SIMP-7.
         run: |
           mkdir _rpms
           # shellcheck disable=SC2086 # rpm_file_paths is a space-separated list
@@ -172,6 +177,10 @@ jobs:
           echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
           echo "Release: ${release_tag}" | tee -a "$GITHUB_STEP_SUMMARY"
 
+          # For the publish job: the release's name and notes
+          echo "$release_tag" > _rpms/release_tag
+          echo "$NOTES" > _rpms/release_notes
+
       - name: 'Keep the RPMs as a workflow artifact'
         uses: actions/upload-artifact@v7
         with:
@@ -180,44 +189,64 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: 'Attach the RPMs to the release'
-        if: ${{ !inputs.dry_run }}
+  publish:
+    name: 'Publish the releases'
+    needs: [plan, build]
+    # Publish whatever built on every OS, even when other modules failed.
+    if: ${{ !cancelled() && !inputs.dry_run && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 'Download the RPMs'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rpms-*
+          path: _artifacts
+
+      - name: 'Create the releases and attach the RPMs'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ steps.collect.outputs.release_tag }}
           TARGET: ${{ github.sha }}
-          NOTES: >-
-            RPMs of ${{ matrix.module.name }} from
-            https://github.com/simp/${{ matrix.module.repo }} at
-            ${{ matrix.module.pin }} (commit ${{ matrix.module.sha }}),
-            built against simp/simp-core ${{ needs.plan.outputs.simp_core_sha }}
-            by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            and signed with RPM-GPG-KEY-SIMP-7.
-          # Every OS's build exports the same public key; only the first
-          # attaches it.
-          ATTACH_KEY: ${{ matrix.os == fromJSON(inputs.build_container_oses)[0] }}
+          OSES: ${{ inputs.build_container_oses }}
         run: |
-          # Each OS's job may be the first to get here, so a failed create is
-          # fine as long as the release exists afterwards.
-          if ! gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$REPO" --target "$TARGET" --latest=false \
-              --title "$TAG" --notes "$NOTES" \
-              || gh release view "$TAG" --repo "$REPO" > /dev/null
-          fi
+          # One job publishes everything, so releases are created one at a
+          # time and a module is published only once it built on every OS.
+          mapfile -t oses < <(jq -r '.[]' <<< "$OSES")
+          mapfile -t tags < <(cat _artifacts/*/release_tag | sort -u)
+          failed=0
 
-          existing="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
-          files=(_rpms/*.rpm)
-          if [ "$ATTACH_KEY" = true ]; then
-            files+=(_rpms/*.pub.asc)
-          fi
-
-          for f in "${files[@]}"; do
-            name="$(basename "$f")"
-            if grep -qxF "$name" <<< "$existing"; then
-              echo "::warning ::${TAG} already has ${name}; leaving the published file in place"
+          for tag in "${tags[@]}"; do
+            dirs=()
+            for os in "${oses[@]}"; do
+              [ -d "_artifacts/rpms-${tag}-${os}" ] && dirs+=("_artifacts/rpms-${tag}-${os}")
+            done
+            if [ "${#dirs[@]}" -ne "${#oses[@]}" ]; then
+              echo "::error ::${tag} built on ${#dirs[@]} of ${#oses[@]} OSes; not publishing it"
+              failed=1
               continue
             fi
-            gh release upload "$TAG" --repo "$REPO" "$f"
-            echo "${TAG}: attached ${name}"
+
+            if ! gh release view "$tag" --repo "$REPO" > /dev/null 2>&1; then
+              gh release create "$tag" --repo "$REPO" --target "$TARGET" --latest=false \
+                --title "$tag" --notes-file "${dirs[0]}/release_notes"
+              echo "${tag}: release created"
+            fi
+
+            existing="$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name')"
+            # Every OS's build exports the same public key; attach the first.
+            files=("${dirs[@]/%//*.rpm}" "${dirs[0]}"/*.pub.asc)
+            # shellcheck disable=SC2068 # expand the per-directory globs
+            for f in ${files[@]}; do
+              name="$(basename "$f")"
+              if grep -qxF "$name" <<< "$existing"; then
+                echo "::warning ::${tag} already has ${name}; leaving the published file in place"
+                continue
+              fi
+              gh release upload "$tag" --repo "$REPO" "$f"
+              echo "${tag}: attached ${name}"
+            done
           done
+
+          exit "$failed"
