@@ -1,0 +1,223 @@
+# Build, sign and release RPMs of the third-party modules pinned in
+# simp-core's Puppetfile.pinned.
+#
+# ------------------------------------------------------------------------------
+#
+# Each third-party module is mirrored at https://github.com/simp/<repo>. This
+# workflow builds it from the mirror at its pinned `:tag` or `:ref`, and
+# attaches the RPMs to a release in this repository named for the package:
+# `<rpm name>-<version>-<release>`, e.g. `pupmod-puppetlabs-stdlib-10.2.0-1`.
+# Nothing is written to the mirrors.
+#
+# Published files never change. When a release already has an RPM of the same
+# name, the new build of it isn't uploaded, and the job warns. To publish a
+# different build of the same version, raise its `:release:` in simp-core's
+# build/rpm/dependencies.yaml so it gets a new release.
+#
+# Every job builds against one commit of simp-core (the `simp_core_ref`
+# input, resolved once), so `build/rpm/dependencies.yaml` and the pins in
+# `Puppetfile.pinned` always come from the same commit.
+#
+# Which modules count as third-party: see .github/scripts/third_party_rpm_matrix.rb
+#
+# `dry_run` (the default) builds and signs the RPMs and keeps them as workflow
+# artifacts for 7 days, without creating or changing any release.
+#
+# Secrets:
+#
+#   SIMP_RELEASE_GPG_SIGNING_KEY             GPG signing key's secret key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_ID          Fingerprint of signing key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_PASSPHRASE  Passphrase to use GPG signing key
+#
+# ------------------------------------------------------------------------------
+---
+name: 'RELENG: Build + release third-party module RPMs'
+
+on:
+  workflow_dispatch:
+    inputs:
+      simp_core_ref:
+        description: 'simp/simp-core branch, tag or commit to take the pins from'
+        required: false
+        default: 'master'
+      modules:
+        description: 'Module names from Puppetfile.pinned, space-separated (empty: every third-party module)'
+        required: false
+        default: ''
+      build_container_oses:
+        description: 'Build container OSes (JSON list)'
+        required: false
+        default: '["el8", "el9", "el10"]'
+      build_container_tag:
+        description: 'Build container tag'
+        required: false
+        default: 'latest'
+      dry_run:
+        description: 'Dry run: build and sign, keep the RPMs as workflow artifacts, change no releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Runs that publish must not overlap.
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.dry_run && github.run_id || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: 'Find the pinned third-party modules'
+    runs-on: ubuntu-latest
+    outputs:
+      simp_core_sha: ${{ steps.plan.outputs.simp_core_sha }}
+      modules: ${{ steps.plan.outputs.modules }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 'Check out simp/simp-core at ${{ inputs.simp_core_ref }}'
+        uses: actions/checkout@v7
+        with:
+          repository: simp/simp-core
+          ref: ${{ inputs.simp_core_ref }}
+          path: simp-core
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+
+      - name: 'List the modules to build'
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODULES: ${{ inputs.modules }}
+        run: |
+          simp_core_sha="$(git -C simp-core rev-parse HEAD)"
+          echo "simp_core_sha=${simp_core_sha}" >> "$GITHUB_OUTPUT"
+          echo "simp/simp-core ${simp_core_sha}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # shellcheck disable=SC2086 # split MODULES into names
+          modules="$(ruby .github/scripts/third_party_rpm_matrix.rb simp-core/Puppetfile.pinned $MODULES)"
+
+          # Resolve every pin to a commit, and describe it for the release notes.
+          resolved='[]'
+          while IFS= read -r m; do
+            repo="$(jq -r .repo <<< "$m")"
+            ref="$(jq -r .ref <<< "$m")"
+            sha="$(gh api "repos/simp/${repo}/commits/${ref}" --jq .sha)"
+            pin="$(jq -r 'if .tag then "tag \(.tag)" else "ref \(.ref)" end' <<< "$m")"
+            m="$(jq -c --arg sha "$sha" --arg pin "$pin" '. + {sha: $sha, pin: $pin}' <<< "$m")"
+            resolved="$(jq -c --argjson m "$m" '. + [$m]' <<< "$resolved")"
+          done < <(jq -c '.[]' <<< "$modules")
+
+          echo "modules=${resolved}" >> "$GITHUB_OUTPUT"
+          jq -r '.[] | "\(.name): simp/\(.repo) \(.pin) (\(.sha))"' <<< "$resolved" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: 'Build ${{ matrix.module.name }} (${{ matrix.os }})'
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.plan.outputs.modules) }}
+        os: ${{ fromJSON(inputs.build_container_oses) }}
+    steps:
+      - name: 'Check out simp/${{ matrix.module.repo }} at ${{ matrix.module.sha }}'
+        uses: actions/checkout@v7
+        with:
+          repository: simp/${{ matrix.module.repo }}
+          ref: ${{ matrix.module.sha }}
+          path: ${{ matrix.module.name }}
+
+      - name: 'Build and sign RPMs'
+        uses: simp/github-action-build-and-sign-pkg-single-rpm@v2
+        id: build-and-sign-rpm
+        with:
+          gpg_signing_key: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY }}
+          gpg_signing_key_id: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY_ID }}
+          gpg_signing_key_passphrase: ${{ secrets.SIMP_RELEASE_GPG_SIGNING_KEY_PASSPHRASE }}
+          gpg_digest_algo: 'sha512'
+          gpg_public_key_name: 'RPM-GPG-KEY-SIMP-7'
+          simp_core_ref_for_building_rpms: ${{ needs.plan.outputs.simp_core_sha }}
+          simp_builder_docker_image: 'ghcr.io/simp/simp-${{ matrix.os }}-build:${{ inputs.build_container_tag }}'
+          path_to_build: ${{ github.workspace }}/${{ matrix.module.name }}
+          verbose: 'no'
+
+      - name: 'Collect the RPMs'
+        id: collect
+        env:
+          rpm_file_paths: ${{ steps.build-and-sign-rpm.outputs.rpm_file_paths }}
+          rpm_gpg_file: ${{ steps.build-and-sign-rpm.outputs.rpm_gpg_file }}
+        run: |
+          mkdir _rpms
+          # shellcheck disable=SC2086 # rpm_file_paths is a space-separated list
+          cp $rpm_file_paths "$rpm_gpg_file" _rpms/
+          find _rpms -type f -printf '%f\n' | sort | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # The release is named for the package, without the dist tag:
+          # <name>-<version>-<release>.el9.src.rpm -> <name>-<version>-<release>
+          mapfile -t srpms < <(find _rpms -name '*.src.rpm' -printf '%f\n')
+          if [ "${#srpms[@]}" -ne 1 ]; then
+            echo "::error ::Expected one SRPM, found ${#srpms[@]}: ${srpms[*]}"
+            exit 1
+          fi
+          release_tag="$(sed -E 's/\.el[0-9]+\.src\.rpm$//' <<< "${srpms[0]}")"
+          if [ "$release_tag" = "${srpms[0]}" ]; then
+            echo "::error ::Can't find the dist tag in ${srpms[0]}"
+            exit 1
+          fi
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "Release: ${release_tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 'Keep the RPMs as a workflow artifact'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rpms-${{ steps.collect.outputs.release_tag }}-${{ matrix.os }}
+          path: _rpms/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: 'Attach the RPMs to the release'
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.collect.outputs.release_tag }}
+          TARGET: ${{ github.sha }}
+          NOTES: >-
+            RPMs of ${{ matrix.module.name }} from
+            https://github.com/simp/${{ matrix.module.repo }} at
+            ${{ matrix.module.pin }} (commit ${{ matrix.module.sha }}),
+            built against simp/simp-core ${{ needs.plan.outputs.simp_core_sha }}
+            by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            and signed with RPM-GPG-KEY-SIMP-7.
+          # Every OS's build exports the same public key; only the first
+          # attaches it.
+          ATTACH_KEY: ${{ matrix.os == fromJSON(inputs.build_container_oses)[0] }}
+        run: |
+          # Each OS's job may be the first to get here, so a failed create is
+          # fine as long as the release exists afterwards.
+          if ! gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --target "$TARGET" --latest=false \
+              --title "$TAG" --notes "$NOTES" \
+              || gh release view "$TAG" --repo "$REPO" > /dev/null
+          fi
+
+          existing="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+          files=(_rpms/*.rpm)
+          if [ "$ATTACH_KEY" = true ]; then
+            files+=(_rpms/*.pub.asc)
+          fi
+
+          for f in "${files[@]}"; do
+            name="$(basename "$f")"
+            if grep -qxF "$name" <<< "$existing"; then
+              echo "::warning ::${TAG} already has ${name}; leaving the published file in place"
+              continue
+            fi
+            gh release upload "$TAG" --repo "$REPO" "$f"
+            echo "${TAG}: attached ${name}"
+          done
